@@ -1,0 +1,427 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  NormanOS - Complete infrastructure stack for the Telegram bot running on
+  AWS App Runner with DynamoDB, ECR, Bedrock access, and SSM secrets.
+
+# ---------------------------------------------------------------------------
+# Parameters
+# ---------------------------------------------------------------------------
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment name.
+
+  ProjectName:
+    Type: String
+    Default: normanos
+    Description: Project name used for resource naming.
+
+  DynamoDBTableName:
+    Type: String
+    Default: FamilyContext
+    Description: DynamoDB table name for user context storage.
+
+  ECRRepositoryName:
+    Type: String
+    Default: normanos
+    Description: ECR repository name for container images.
+
+  AppRunnerCpu:
+    Type: String
+    Default: "1024"
+    AllowedValues: ["256", "512", "1024", "2048", "4096"]
+    Description: App Runner instance CPU units (1024 = 1 vCPU).
+
+  AppRunnerMemory:
+    Type: String
+    Default: "2048"
+    AllowedValues: ["512", "1024", "2048", "3072", "4096", "6144", "8192", "10240", "12288"]
+    Description: App Runner instance memory in MB.
+
+  AppRunnerMinInstances:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 25
+    Description: Minimum number of App Runner instances.
+
+  AppRunnerMaxInstances:
+    Type: Number
+    Default: 3
+    MinValue: 1
+    MaxValue: 25
+    Description: Maximum number of App Runner instances.
+
+  AppRunnerMaxConcurrency:
+    Type: Number
+    Default: 100
+    MinValue: 1
+    MaxValue: 200
+    Description: Maximum concurrent requests per instance before scaling.
+
+  SSMPrefix:
+    Type: String
+    Default: /normanos/prod
+    Description: SSM Parameter Store prefix for secrets.
+
+  ContainerImageTag:
+    Type: String
+    Default: latest
+    Description: Docker image tag to deploy.
+
+  TelegramBotToken:
+    Type: String
+    NoEcho: true
+    Description: Telegram Bot API token.
+
+  TelegramSecretToken:
+    Type: String
+    NoEcho: true
+    Description: Telegram webhook secret token for request verification.
+
+  GoogleCredentialsJSON:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Google Service Account JSON credentials (optional).
+
+  TodoistApiToken:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Todoist API token (optional).
+
+# ---------------------------------------------------------------------------
+# Conditions
+# ---------------------------------------------------------------------------
+Conditions:
+  HasGoogleCredentials:
+    !Not [!Equals [!Ref GoogleCredentialsJSON, ""]]
+  HasTodoistToken:
+    !Not [!Equals [!Ref TodoistApiToken, ""]]
+
+# ---------------------------------------------------------------------------
+# Resources
+# ---------------------------------------------------------------------------
+Resources:
+
+  # =========================================================================
+  # DynamoDB
+  # =========================================================================
+  FamilyContextTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Ref DynamoDBTableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: user_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: user_id
+          KeyType: HASH
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: cloudformation
+
+  # =========================================================================
+  # ECR
+  # =========================================================================
+  ECRRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Ref ECRRepositoryName
+      ImageTagMutability: MUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Keep last 10 images",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": 10
+                },
+                "action": {
+                  "type": "expire"
+                }
+              }
+            ]
+          }
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: cloudformation
+
+  # =========================================================================
+  # IAM - App Runner Instance Role (runtime permissions)
+  # =========================================================================
+  AppRunnerInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Environment}-apprunner-instance"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: tasks.apprunner.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Sub "${ProjectName}-${Environment}-bedrock-invoke"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: BedrockInvoke
+                Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: !Sub "arn:aws:bedrock:${AWS::Region}::foundation-model/anthropic.claude-sonnet-4-5-20250929-v1:0"
+        - PolicyName: !Sub "${ProjectName}-${Environment}-dynamodb"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: DynamoDBAccess
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                Resource: !GetAtt FamilyContextTable.Arn
+        - PolicyName: !Sub "${ProjectName}-${Environment}-ssm-read"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: SSMReadSecrets
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SSMPrefix}/*"
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: cloudformation
+
+  # =========================================================================
+  # IAM - App Runner ECR Access Role (image pull permissions)
+  # =========================================================================
+  AppRunnerECRAccessRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Environment}-apprunner-ecr-access"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: build.apprunner.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSAppRunnerServicePolicyForECRAccess
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: cloudformation
+
+  # =========================================================================
+  # SSM Parameter Store - Secrets
+  # =========================================================================
+  SSMTelegramBotToken:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "${SSMPrefix}/telegram-bot-token"
+      Type: String
+      Value: !Ref TelegramBotToken
+      Description: Telegram Bot API token
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        ManagedBy: cloudformation
+
+  SSMTelegramSecretToken:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "${SSMPrefix}/telegram-secret-token"
+      Type: String
+      Value: !Ref TelegramSecretToken
+      Description: Telegram webhook secret token
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        ManagedBy: cloudformation
+
+  SSMGoogleCredentialsJSON:
+    Type: AWS::SSM::Parameter
+    Condition: HasGoogleCredentials
+    Properties:
+      Name: !Sub "${SSMPrefix}/google-credentials-json"
+      Type: String
+      Value: !Ref GoogleCredentialsJSON
+      Description: Google Service Account JSON credentials
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        ManagedBy: cloudformation
+
+  SSMTodoistApiToken:
+    Type: AWS::SSM::Parameter
+    Condition: HasTodoistToken
+    Properties:
+      Name: !Sub "${SSMPrefix}/todoist-api-token"
+      Type: String
+      Value: !Ref TodoistApiToken
+      Description: Todoist API token
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+        ManagedBy: cloudformation
+
+  # =========================================================================
+  # App Runner - Auto Scaling Configuration
+  # =========================================================================
+  AppRunnerAutoScalingConfig:
+    Type: AWS::AppRunner::AutoScalingConfiguration
+    Properties:
+      AutoScalingConfigurationName: !Sub "${ProjectName}-${Environment}-scaling"
+      MinSize: !Ref AppRunnerMinInstances
+      MaxSize: !Ref AppRunnerMaxInstances
+      MaxConcurrency: !Ref AppRunnerMaxConcurrency
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: cloudformation
+
+  # =========================================================================
+  # App Runner - Service
+  # =========================================================================
+  AppRunnerService:
+    Type: AWS::AppRunner::Service
+    DependsOn:
+      - AppRunnerInstanceRole
+      - AppRunnerECRAccessRole
+      - FamilyContextTable
+    Properties:
+      ServiceName: !Sub "${ProjectName}-${Environment}"
+      SourceConfiguration:
+        AuthenticationConfiguration:
+          AccessRoleArn: !GetAtt AppRunnerECRAccessRole.Arn
+        AutoDeploymentsEnabled: true
+        ImageRepository:
+          ImageIdentifier: !Sub "${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${ECRRepositoryName}:${ContainerImageTag}"
+          ImageRepositoryType: ECR
+          ImageConfiguration:
+            Port: "8000"
+            RuntimeEnvironmentVariables:
+              - Name: AWS_REGION
+                Value: !Ref "AWS::Region"
+              - Name: DYNAMODB_TABLE
+                Value: !Ref DynamoDBTableName
+              - Name: SSM_PREFIX
+                Value: !Ref SSMPrefix
+              - Name: TELEGRAM_WEBHOOK_URL
+                Value: ""
+      InstanceConfiguration:
+        Cpu: !Ref AppRunnerCpu
+        Memory: !Ref AppRunnerMemory
+        InstanceRoleArn: !GetAtt AppRunnerInstanceRole.Arn
+      AutoScalingConfigurationArn: !GetAtt AppRunnerAutoScalingConfig.AutoScalingConfigurationArn
+      HealthCheckConfiguration:
+        Protocol: HTTP
+        Path: /health
+        Interval: 10
+        Timeout: 5
+        HealthyThreshold: 2
+        UnhealthyThreshold: 3
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: ManagedBy
+          Value: cloudformation
+
+# ---------------------------------------------------------------------------
+# Outputs
+# ---------------------------------------------------------------------------
+Outputs:
+  ECRRepositoryURL:
+    Description: ECR repository URL for docker push
+    Value: !GetAtt ECRRepository.RepositoryUri
+    Export:
+      Name: !Sub "${AWS::StackName}-ECRRepositoryURL"
+
+  AppRunnerServiceURL:
+    Description: App Runner service URL
+    Value: !Sub "https://${AppRunnerService.ServiceUrl}"
+    Export:
+      Name: !Sub "${AWS::StackName}-AppRunnerServiceURL"
+
+  AppRunnerServiceArn:
+    Description: App Runner service ARN
+    Value: !GetAtt AppRunnerService.ServiceArn
+    Export:
+      Name: !Sub "${AWS::StackName}-AppRunnerServiceArn"
+
+  AppRunnerServiceId:
+    Description: App Runner service ID
+    Value: !GetAtt AppRunnerService.ServiceId
+    Export:
+      Name: !Sub "${AWS::StackName}-AppRunnerServiceId"
+
+  DynamoDBTableName:
+    Description: DynamoDB table name
+    Value: !Ref FamilyContextTable
+    Export:
+      Name: !Sub "${AWS::StackName}-DynamoDBTableName"
+
+  DynamoDBTableArn:
+    Description: DynamoDB table ARN
+    Value: !GetAtt FamilyContextTable.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-DynamoDBTableArn"
+
+  InstanceRoleArn:
+    Description: App Runner instance IAM role ARN
+    Value: !GetAtt AppRunnerInstanceRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-InstanceRoleArn"
+
+  WebhookURL:
+    Description: Full Telegram webhook URL to register
+    Value: !Sub "https://${AppRunnerService.ServiceUrl}/webhook"
+    Export:
+      Name: !Sub "${AWS::StackName}-WebhookURL"
+
+  TelegramSetWebhookCommand:
+    Description: curl command to register the Telegram webhook (fill in bot token)
+    Value: !Sub >-
+      curl -X POST "https://api.telegram.org/bot<BOT_TOKEN>/setWebhook"
+      -H "Content-Type: application/json"
+      -d '{"url":"https://${AppRunnerService.ServiceUrl}/webhook","secret_token":"<SECRET_TOKEN>"}'

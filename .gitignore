@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.mypy_cache/
+.pytest_cache/
+venv/
+.venv/
+
+# Environment
+.env
+*.tfvars
+!terraform.tfvars.example
+!local.tfvars
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.backup
+.terraform.lock.hcl
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker
+*.tar
+
+# LocalStack
+.localstack/
+
+# Secrets and credentials
+google-svc-acct-key.json
+telegram-bot.txt
+
+# Binary files
+*.dmg

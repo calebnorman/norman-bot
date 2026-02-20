@@ -1,0 +1,26 @@
+# Copy to terraform.tfvars and fill in values
+# DO NOT commit terraform.tfvars to version control
+
+# AWS Identity Center (SSO) — use your SSO profile name
+# Run `aws sso login --profile <name>` before terraform commands
+aws_profile   = "your-sso-profile-name"
+aws_region    = "us-east-1"
+environment   = "prod"
+project_name  = "normanos"
+
+dynamodb_table_name = "FamilyContext"
+ecr_repository_name = "normanos"
+
+apprunner_cpu           = "1024"
+apprunner_memory        = "2048"
+apprunner_min_instances = 1
+apprunner_max_instances = 3
+
+ssm_prefix = "/normanos/prod"
+
+# Sensitive — provide via CLI, env vars, or tfvars (never commit)
+# terraform apply -var="telegram_bot_token=YOUR_TOKEN"
+telegram_bot_token      = ""
+telegram_secret_token   = ""
+google_credentials_json = ""
+todoist_api_token       = ""

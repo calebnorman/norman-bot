@@ -1,0 +1,30 @@
+version: 1.0
+
+service:
+  port: 8000
+  healthcheck:
+    path: /health
+    interval: 10
+    timeout: 5
+    healthy_threshold: 2
+    unhealthy_threshold: 3
+
+  env:
+    - name: TELEGRAM_BOT_TOKEN
+      value: ""
+    - name: TELEGRAM_WEBHOOK_URL
+      value: ""
+    - name: TELEGRAM_SECRET_TOKEN
+      value: ""
+    - name: AWS_REGION
+      value: "us-east-1"
+    - name: DYNAMODB_TABLE
+      value: "FamilyContext"
+
+  instance:
+    cpu: 1
+    memory: 2
+
+  autoscaling:
+    min: 1
+    max: 3
